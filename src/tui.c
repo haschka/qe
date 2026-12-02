@@ -308,6 +308,7 @@ enum {
     ST_BAD,    /* one that did not */
     ST_HOTDIM, /* the amber, muted: the trend's older answer seconds */
     ST_VIS,    /* the vision tower's violet, bold: the IMAGE label and its bar */
+    ST_VISPART, /* its partly filled cell: the violet on the track, as ST_PART is the blue */
     ST_BADGE,  /* the wordmark: dark on the blue */
     ST_PILL_OK,  /* a finish reason, as a badge: dark on green */
     ST_PILL_HOT, /* ... dark on amber */
@@ -346,6 +347,7 @@ static void palette_init(void) {
         snprintf(sgr[ST_BAD], sizeof sgr[0], "\033[38;2;255;110;110m");
         snprintf(sgr[ST_HOTDIM], sizeof sgr[0], "\033[38;2;166;133;66m");
         snprintf(sgr[ST_VIS], sizeof sgr[0], "\033[1;38;2;190;160;255m");
+        snprintf(sgr[ST_VISPART], sizeof sgr[0], "\033[38;2;190;160;255;48;2;34;48;58m");
         snprintf(sgr[ST_BADGE], sizeof sgr[0], "\033[1;38;2;10;24;36;48;2;102;204;255m");
         snprintf(sgr[ST_PILL_OK], sizeof sgr[0], "\033[38;2;10;30;18;48;2;119;221;153m");
         snprintf(sgr[ST_PILL_HOT], sizeof sgr[0], "\033[38;2;40;28;6;48;2;255;204;102m");
@@ -369,6 +371,7 @@ static void palette_init(void) {
         snprintf(sgr[ST_BAD], sizeof sgr[0], "\033[38;5;203m");
         snprintf(sgr[ST_HOTDIM], sizeof sgr[0], "\033[38;5;136m");
         snprintf(sgr[ST_VIS], sizeof sgr[0], "\033[1;38;5;147m");
+        snprintf(sgr[ST_VISPART], sizeof sgr[0], "\033[38;5;147;48;5;236m");
         snprintf(sgr[ST_BADGE], sizeof sgr[0], "\033[1;38;5;16;48;5;81m");
         snprintf(sgr[ST_PILL_OK], sizeof sgr[0], "\033[38;5;16;48;5;114m");
         snprintf(sgr[ST_PILL_HOT], sizeof sgr[0], "\033[38;5;16;48;5;221m");
@@ -391,6 +394,7 @@ static void palette_init(void) {
         snprintf(sgr[ST_BAD], sizeof sgr[0], "\033[91m");
         snprintf(sgr[ST_HOTDIM], sizeof sgr[0], "\033[33m");
         snprintf(sgr[ST_VIS], sizeof sgr[0], "\033[1;95m");
+        snprintf(sgr[ST_VISPART], sizeof sgr[0], "\033[95m");
         snprintf(sgr[ST_BADGE], sizeof sgr[0], "\033[1;30;106m");
         snprintf(sgr[ST_PILL_OK], sizeof sgr[0], "\033[30;102m");
         snprintf(sgr[ST_PILL_HOT], sizeof sgr[0], "\033[30;103m");
@@ -658,7 +662,7 @@ static void ln_bar(ln *l, int width, long done, long total, int active, int visi
     }
     int used = full;
     if (rem && used < width) {
-        ln_put(l, g.part[rem], color ? (vision ? ST_VIS : active ? ST_PART : ST_PARTDIM) : ST_PLAIN);
+        ln_put(l, g.part[rem], color ? (vision ? ST_VISPART : active ? ST_PART : ST_PARTDIM) : ST_PLAIN);
         used++;
     }
     o = 0;
