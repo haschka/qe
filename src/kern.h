@@ -415,7 +415,21 @@ static inline void qe_exp2v(const float *x, float *out, long n) {
            : _mm256_dpbusd_epi32((PV), (U), (X)))
 #else
 #define QE_I8_BIAS(SSD, V, M80) _mm256_xor_si256((V), (M80))
+
+/* vpdpbusd for hosts without AVX-VNNI (e.g. Haswell). maddubs would saturate its i16
+ * pair sums, so the bytes are widened first: even and odd bytes each go through one
+ * madd_epi16, which is exact over the whole u8 x s8 range. */
+static inline __m256i qe_dpbusd_avx2(__m256i pv, __m256i u, __m256i x) {
+    const __m256i lo = _mm256_madd_epi16(_mm256_and_si256(u, _mm256_set1_epi16(0x00ff)),
+                                         _mm256_srai_epi16(_mm256_slli_epi16(x, 8), 8));
+    const __m256i hi = _mm256_madd_epi16(_mm256_srli_epi16(u, 8), _mm256_srai_epi16(x, 8));
+    return _mm256_add_epi32(pv, _mm256_add_epi32(lo, hi));
+}
+#if defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__))
 #define QE_I8_DOT(SSD, U, X, PV) _mm256_dpbusd_epi32((PV), (U), (X))
+#else
+#define QE_I8_DOT(SSD, U, X, PV) qe_dpbusd_avx2((PV), (U), (X))
+#endif
 #endif
 
 /* A weight vector straight out of a block: biased for the unsigned dot, itself for the

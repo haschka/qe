@@ -1155,6 +1155,14 @@ int qe_gemv_q8_0_flat_i8(const void *restrict W, const float *restrict ws,
     return 0;
 }
 
+#else
+/* No signed-only walk on this build: nonzero sends the caller to qe_gemv_i8_t. */
+int qe_gemv_q8_0_flat_i8(const void *restrict W, const float *restrict ws,
+                         const qe_i8panel *restrict a, int T, float *const *restrict ys,
+                         long n_rows, long K, long ldd, int tile_r) {
+    (void)W, (void)ws, (void)a, (void)T, (void)ys, (void)n_rows, (void)K, (void)ldd, (void)tile_r;
+    return 1;
+}
 #endif /* AVXVNNIINT8 */
 
 #endif /* x86 */
