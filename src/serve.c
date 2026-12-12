@@ -221,6 +221,7 @@ typedef struct {
      * is not two strings. See qe_utf8_feed. */
     qe_utf8_out u_text, u_reason, u_args;
     int n_calls;
+    size_t args_sent; /* bytes of the open call's argument object already streamed */
     char call_name[256];
     char call_id[64];
     const char *finish; /* set when the assistant turn closed on its own */
@@ -431,6 +432,7 @@ static void sink_call_open(sink *k, const qe_turn_ev *ev) {
     memcpy(k->call_name, ev->name, nlen);
     k->call_name[nlen] = 0;
     snprintf(k->call_id, sizeof k->call_id, "%s", ev->call_id ? ev->call_id : "call-0");
+    k->args_sent = 0;
 
     if (k->streaming) {
         qe_str d = { 0 };
@@ -445,26 +447,59 @@ static void sink_call_open(sink *k, const qe_turn_ev *ev) {
     }
 }
 
-/* The arguments arrive whole. On the wire "arguments" is a JSON object carried
- * inside a string, which is why it is escaped rather than nested. */
+/* One piece of a call's arguments on the stream. On the wire "arguments" is a JSON
+ * object carried inside a string, which is why it is escaped rather than nested,
+ * and why a client appends the pieces of one index before it parses them. */
+static void sink_args_delta(sink *k, int index, const char *p, size_t n) {
+    qe_str d = { 0 };
+    qe_str_puts(&d, "{\"tool_calls\":[{\"index\":");
+    qe_str_appendf(&d, "%d,\"function\":{\"arguments\":", index);
+    qe_str_json_str(&d, p ? p : "", n);
+    qe_str_puts(&d, "}}]}");
+    sink_chunk(k, d.p ? d.p : "{}", NULL);
+    qe_str_free(&d);
+}
+
+/* The argument object as it grows (see chat.h): a file write shows on the stream
+ * while it is being written, instead of a call that sits empty until it closes. */
+static void sink_call_part(sink *k, const qe_turn_ev *ev) {
+    size_t n = (size_t)(ev->nbytes > 0 ? ev->nbytes : 0);
+    if (!n)
+        return;
+    k->args_sent += n;
+    if (!k->streaming)
+        return;
+    qe_str piece = { 0 };
+    qe_utf8_feed(&k->u_args, &piece, ev->utf8 ? ev->utf8 : "", n);
+    if (piece.len)
+        sink_args_delta(k, ev->index, piece.p, piece.len);
+    qe_str_free(&piece);
+}
+
+/* The whole argument object, when the block has closed. The stream already
+ * carries the pieces of it, which are its prefix, so only the rest goes out
+ * there; the finished reply records it whole. */
 static void sink_call_args(sink *k, const qe_turn_ev *ev) {
     size_t alen = (size_t)(ev->nbytes > 0 ? ev->nbytes : 0);
-    /* One call's arguments arrive whole, so the state is emptied here rather than
-     * carried to the next: an argument list that stops inside a character has no
-     * next token to complete it. */
-    qe_str args = { 0 };
-    if (qe_utf8_feed(&k->u_args, &args, ev->utf8 ? ev->utf8 : "", alen))
-        args.err = 1;
-    qe_utf8_finish(&k->u_args);
-    if (k->streaming) {
-        qe_str d = { 0 };
-        qe_str_puts(&d, "{\"tool_calls\":[{\"index\":");
-        qe_str_appendf(&d, "%d,\"function\":{\"arguments\":", ev->index);
-        qe_str_json_str(&d, args.p ? args.p : "", args.len);
-        qe_str_puts(&d, "}}]}");
-        sink_chunk(k, d.p ? d.p : "{}", NULL);
-        qe_str_free(&d);
+    const char *whole = ev->utf8 ? ev->utf8 : "";
+    size_t sent = k->args_sent < alen ? k->args_sent : alen;
+    if (k->streaming && alen > sent) {
+        qe_str rest = { 0 };
+        qe_utf8_feed(&k->u_args, &rest, whole + sent, alen - sent);
+        if (rest.len || !sent)
+            sink_args_delta(k, ev->index, rest.p, rest.len);
+        qe_str_free(&rest);
     }
+    /* One call's arguments end here, so the state is emptied rather than carried
+     * to the next: an argument list that stops inside a character has no next
+     * token to complete it. */
+    qe_utf8_finish(&k->u_args);
+    qe_utf8_out u = { 0 };
+    qe_str args = { 0 };
+    if (qe_utf8_feed(&u, &args, whole, alen))
+        args.err = 1;
+    qe_utf8_finish(&u);
+    qe_utf8_free(&u);
     if (k->n_calls)
         qe_str_puts(&k->calls, ",");
     qe_str_puts(&k->calls, "{\"id\":");
@@ -528,6 +563,7 @@ static int chat_event(void *vp, const qe_turn_ev *ev) {
     case QE_TURN_REASONING: sink_text(k, 1, ev->utf8, ev->nbytes); break;
     case QE_TURN_CALL_OPEN: sink_call_open(k, ev); break;
     case QE_TURN_CALL_ARGS: sink_call_args(k, ev); break;
+    case QE_TURN_CALL_ARGS_PART: sink_call_part(k, ev); break;
     case QE_TURN_CALL_CLOSE: break;
     case QE_TURN_STOP:      k->finish = ev->finish; break;
     case QE_TURN_CALL_DROPPED: sink_dropped(k, ev); break;

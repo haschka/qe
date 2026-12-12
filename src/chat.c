@@ -114,8 +114,10 @@ static void put_tag_value(qe_str *o, const char *name, const char *val) {
  * json.dumps, which py_jvalue below reproduces - and the two were once one function,
  * which put a schema block in every prompt that the model had never seen. */
 
-static void put_jstr(qe_str *o, const char *p, size_t n) {
-    putc1(o, '"');
+/* The inside of a JSON string, without its quotes. A value reported in pieces is
+ * escaped piece by piece, and esc_cut is what makes that the same bytes as one
+ * piece would have been. */
+static void put_jesc(qe_str *o, const char *p, size_t n) {
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)p[i];
         const char *e = NULL;
@@ -173,7 +175,37 @@ static void put_jstr(qe_str *o, const char *p, size_t n) {
             qe_str_appendf(o, "\\u%04x\\u%04x", hi, lo);
         }
     }
+}
+
+static void put_jstr(qe_str *o, const char *p, size_t n) {
     putc1(o, '"');
+    put_jesc(o, p, n);
+    putc1(o, '"');
+}
+
+/* The longest prefix of p[from, to) that put_jesc reads in whole steps. A step is
+ * one byte, or a lead byte with the continuation bytes it announces; a step that
+ * could still be completed by bytes not yet written is left for the next piece. */
+static size_t esc_cut(const char *p, size_t from, size_t to) {
+    size_t i = from;
+    while (i < to) {
+        unsigned char c = (unsigned char)p[i];
+        if (c < 0x80) {
+            i++;
+            continue;
+        }
+        int extra = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+        if (i + (size_t)extra >= to)
+            break;
+        int ok = 1;
+        for (int k = 1; k <= extra; k++)
+            if (((unsigned char)p[i + (size_t)k] & 0xc0) != 0x80) {
+                ok = 0;
+                break;
+            }
+        i += ok ? 1 + (size_t)extra : 1;
+    }
+    return i;
 }
 
 static void put_num(qe_str *o, double d) {
@@ -1102,6 +1134,16 @@ struct qe_turn {
     long content_bytes;   /* answer text reported so far */
     int announced; /* the request in the block has been opened to the client */
     int aborted;   /* one was opened and its block never closed */
+    /* The argument object of the request in the block, built while the block grows
+     * (args_advance) and reported as it grows. */
+    qe_str args;
+    size_t a_sent;  /* bytes of args reported so far */
+    size_t a_pos;   /* where the next parameter is looked for */
+    size_t a_vs;    /* the value of the parameter being read starts here */
+    size_t a_vstart; /* the same, after the newline that frames it */
+    size_t a_vemit; /* a string value has been written into args up to here */
+    size_t a_name_at, a_name_len;
+    int a_state, a_kind, a_first, a_lead;
 };
 
 qe_turn *qe_turn_new(qe_turn_cb cb, void *user, int starts_in_reasoning) {
@@ -1134,6 +1176,7 @@ void qe_turn_free(qe_turn *t) {
     free(t->ids);
     qe_str_free(&t->block);
     qe_str_free(&t->blank);
+    qe_str_free(&t->args);
     qe_str_free(&t->reasoning);
     free(t);
 }
@@ -1535,6 +1578,178 @@ static int emit_json_call(qe_turn *t) {
     return rc;
 }
 
+/* ------------------------------------------------------- the argument object
+ *
+ * The argument object of the request in the block, built while the block grows,
+ * so that a client sees a file being written instead of a call that sits empty for
+ * a minute. A string parameter (the schema says which) is opened as soon as its tag
+ * is whole and its value goes out as it arrives; what is held back is only what may
+ * still turn out to be structure: bytes that may begin a closing tag, the newline
+ * that may be the one framing the value, and a character whose bytes are not all
+ * there yet. Any other value waits for its parameter to close, because only then
+ * is it known what it is. The same code finishes the object when the block closes,
+ * so the pieces reported are exactly the object reported whole. */
+
+enum { A_NONE, A_IDLE, A_STR, A_OTHER, A_DONE };
+
+/* Where text that may begin a closing tag starts in p[from, to), or to. */
+static size_t tag_holdback(const char *p, size_t from, size_t to) {
+    char a[32], b[32];
+    snprintf(a, sizeof a, "%c/%s%c", (char)60, "parameter", (char)62);
+    snprintf(b, sizeof b, "%c/%s%c", (char)60, "function", (char)62);
+    size_t la = strlen(a), lb = strlen(b);
+    size_t start = to > from + la ? to - la : from;
+    for (size_t i = start; i < to; i++) {
+        if (p[i] != (char)60)
+            continue;
+        size_t m = to - i;
+        if ((m < la && !memcmp(p + i, a, m)) || (m < lb && !memcmp(p + i, b, m)))
+            return i;
+    }
+    return to;
+}
+
+static void args_reset(qe_turn *t) {
+    t->a_state = A_NONE;
+    t->args.len = 0;
+    t->args.err = 0;
+    t->a_sent = 0;
+}
+
+/* The bytes of the object not reported yet. */
+static int args_report(qe_turn *t) {
+    if (t->args.err || t->args.len <= t->a_sent || t->calls < 0)
+        return 0;
+    qe_turn_ev ev = { .kind = QE_TURN_CALL_ARGS_PART, .index = t->calls,
+                      .call_id = t->ids ? t->ids[t->calls] : NULL,
+                      .utf8 = t->args.p + t->a_sent, .nbytes = (int)(t->args.len - t->a_sent) };
+    t->a_sent = t->args.len;
+    return emit(t, &ev);
+}
+
+/* The object, as far as the block allows; final: the block has closed. */
+static int args_advance(qe_turn *t, int final) {
+    const char *p = t->block.p;
+    size_t n = t->block.len;
+    slice fname;
+    size_t after = 0;
+    if (!p || find_open(p, n, 0, "function", &fname, NULL, &after))
+        return 0;
+    if (t->a_state == A_NONE) {
+        t->args.len = 0;
+        t->args.err = 0;
+        t->a_sent = 0;
+        putc1(&t->args, '{');
+        t->a_pos = after;
+        t->a_first = 1;
+        t->a_state = A_IDLE;
+    }
+    for (;;) {
+        if (t->a_state == A_IDLE) {
+            slice pname;
+            size_t at = 0, tag_after = 0, fat = 0, fafter = 0;
+            if (find_open(p, n, t->a_pos, "parameter", &pname, &at, &tag_after)) {
+                if (final)
+                    t->a_state = A_DONE;
+                break;
+            }
+            if ((!find_close(p, n, t->a_pos, "function", &fat, &fafter) && at > fat) || !pname.n) {
+                t->a_state = A_DONE;
+                break;
+            }
+            t->a_name_at = (size_t)(pname.p - p);
+            t->a_name_len = pname.n;
+            t->a_vs = t->a_vstart = t->a_vemit = tag_after;
+            t->a_kind = param_kind(t->tools, fname, pname);
+            t->a_lead = 0;
+            if (t->a_kind == ARG_STRING) {
+                if (!t->a_first)
+                    putc1(&t->args, ',');
+                t->a_first = 0;
+                put_jstr(&t->args, pname.p, pname.n);
+                qe_str_puts(&t->args, ":\"");
+                t->a_state = A_STR;
+            } else {
+                t->a_state = A_OTHER;
+            }
+        }
+        if (t->a_state == A_STR) {
+            if (!t->a_lead) {
+                /* the newline that frames the value, if that is what comes first */
+                if (t->a_vs >= n && !final)
+                    break;
+                if (t->a_vs < n && p[t->a_vs] == '\n')
+                    t->a_vstart = t->a_vemit = t->a_vs + 1;
+                t->a_lead = 1;
+            }
+            size_t cat = 0, cafter = 0, fat = 0, fafter = 0;
+            if (!find_close(p, n, t->a_vemit, "parameter", &cat, &cafter)) {
+                size_t ve = cat;
+                if (ve > t->a_vstart && p[ve - 1] == '\n')
+                    ve--;
+                if (ve < t->a_vemit)
+                    ve = t->a_vemit;
+                put_jesc(&t->args, p + t->a_vemit, ve - t->a_vemit);
+                putc1(&t->args, '"');
+                t->a_pos = cafter;
+                t->a_state = A_IDLE;
+                continue;
+            }
+            /* not closed yet: a closing of the function may still be part of the
+             * value, so nothing from there on is reported until it is known */
+            size_t end = n;
+            if (!find_close(p, n, t->a_vemit, "function", &fat, &fafter))
+                end = fat;
+            if (final) {
+                /* the model never closed the parameter: its value is what it wrote
+                 * up to the end of the function */
+                size_t ve = end;
+                if (ve > t->a_vstart && p[ve - 1] == '\n')
+                    ve--;
+                if (ve < t->a_vemit)
+                    ve = t->a_vemit;
+                put_jesc(&t->args, p + t->a_vemit, ve - t->a_vemit);
+                putc1(&t->args, '"');
+                t->a_state = A_DONE;
+                break;
+            }
+            size_t safe = tag_holdback(p, t->a_vemit, end);
+            if (safe > t->a_vemit && p[safe - 1] == '\n')
+                safe--;
+            safe = esc_cut(p, t->a_vemit, safe);
+            put_jesc(&t->args, p + t->a_vemit, safe - t->a_vemit);
+            t->a_vemit = safe;
+            break;
+        }
+        if (t->a_state == A_OTHER) {
+            size_t cat = 0, cafter = 0;
+            if (find_close(p, n, t->a_vs, "parameter", &cat, &cafter)) {
+                if (final)
+                    t->a_state = A_DONE;
+                break;
+            }
+            size_t vs = t->a_vs, ve = cat;
+            if (vs < ve && p[vs] == '\n')
+                vs++;
+            if (ve > vs && p[ve - 1] == '\n')
+                ve--;
+            if (!t->a_first)
+                putc1(&t->args, ',');
+            t->a_first = 0;
+            put_jstr(&t->args, p + t->a_name_at, t->a_name_len);
+            putc1(&t->args, ':');
+            put_arg_value(&t->args, p + vs, ve - vs, t->a_kind);
+            t->a_pos = cafter;
+            t->a_state = A_IDLE;
+            continue;
+        }
+        break;
+    }
+    if (final)
+        putc1(&t->args, '}');
+    return args_report(t);
+}
+
 static int emit_call(qe_turn *t) {
     int rc = announce_call(t);
     if (rc)
@@ -1550,52 +1765,16 @@ static int emit_call(qe_turn *t) {
                           .nbytes = (int)t->block.len };
         return emit(t, &ev);
     }
-    const char *p = t->block.p;
-    size_t n = t->block.len;
-    size_t after = 0;
-    slice fname;
-    find_open(p, n, 0, "function", &fname, NULL, &after);
-
-    qe_str args = { 0 };
-    putc1(&args, '{');
-    size_t pos = after;
-    int first = 1;
-    for (;;) {
-        size_t fat = 0, fafter = 0;
-        int closed = !find_close(p, n, pos, "function", &fat, &fafter);
-        slice pname;
-        size_t tag_at = 0, tag_after = 0;
-        if (find_open(p, n, pos, "parameter", &pname, &tag_at, &tag_after))
-            break;
-        if (closed && tag_at > fat)
-            break;
-        if (!pname.n)
-            break;
-        size_t cat = 0, cafter = 0;
-        if (find_close(p, n, tag_after, "parameter", &cat, &cafter))
-            break;
-        size_t vs = tag_after, ve = cat;
-        if (vs < ve && p[vs] == '\n')
-            vs++;
-        if (ve > vs && p[ve - 1] == '\n')
-            ve--;
-        if (!first)
-            putc1(&args, ',');
-        first = 0;
-        put_jstr(&args, pname.p, pname.n);
-        putc1(&args, ':');
-        put_arg_value(&args, p + vs, ve - vs, param_kind(t->tools, fname, pname));
-        pos = cafter;
-    }
-    putc1(&args, '}');
+    rc = args_advance(t, 1);
     /* The call is open on the client's side, so it gets an argument object whatever
      * happens here; an allocation that failed half way is an empty one. */
-    const int bad = args.err;
+    const int bad = t->args.err;
 
     qe_turn_ev ev = { .kind = QE_TURN_CALL_ARGS, .index = t->calls, .call_id = t->ids[t->calls],
-                      .utf8 = bad || !args.p ? "{}" : args.p,
-                      .nbytes = bad || !args.p ? 2 : (int)args.len };
-    rc = emit(t, &ev);
+                      .utf8 = bad || !t->args.p ? "{}" : t->args.p,
+                      .nbytes = bad || !t->args.p ? 2 : (int)t->args.len };
+    if (!rc)
+        rc = emit(t, &ev);
     if (!rc) {
         ev.kind = QE_TURN_CALL_CLOSE;
         ev.utf8 = NULL;
@@ -1604,7 +1783,7 @@ static int emit_call(qe_turn *t) {
     }
     t->calls++;
     t->announced = 0;
-    qe_str_free(&args);
+    args_reset(t);
     return rc;
 }
 
@@ -1647,6 +1826,7 @@ int qe_turn_token(qe_turn *t, int id, const char *utf8, int nbytes) {
         if (t->announced) /* a second opening inside an open request: the first is cut off */
             t->aborted = 1;
         t->announced = 0;
+        args_reset(t);
         t->state = ST_BLOCK;
         t->block.len = 0; /* keep the capacity; blocks repeat within a turn */
         t->blank.len = 0; /* the empty line before a request belongs to neither side */
@@ -1674,6 +1854,7 @@ int qe_turn_token(qe_turn *t, int id, const char *utf8, int nbytes) {
             if (t->announced)
                 t->aborted = 1;
             t->announced = 0;
+            args_reset(t);
         }
         return flush_blank(t, t->calls == 0) || rescue_answer(t) || finish_turn(t);
     default:
@@ -1684,10 +1865,12 @@ int qe_turn_token(qe_turn *t, int id, const char *utf8, int nbytes) {
     switch (t->state) {
     case ST_REASON:
         return emit_text(t, QE_TURN_REASONING, utf8, nbytes);
-    case ST_BLOCK:
+    case ST_BLOCK: {
         if (qe_str_append(&t->block, utf8, (size_t)nbytes))
             return 1;
-        return t->announced ? 0 : announce_call(t);
+        int rc = t->announced ? 0 : announce_call(t);
+        return rc ? rc : t->announced ? args_advance(t, 0) : 0;
+    }
     case ST_ECHO:
         return 0;
     default:
@@ -1706,6 +1889,7 @@ int qe_turn_end(qe_turn *t) {
         if (t->announced)
             t->aborted = 1;
         t->announced = 0;
+        args_reset(t);
     }
     return flush_blank(t, t->calls == 0);
 }

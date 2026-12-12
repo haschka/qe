@@ -191,10 +191,12 @@ int qe_chat_record_image(qe_chat *r, const char *url, char *why, size_t whyn);
  *
  * A tool call is opened as soon as its function's name is whole, so a client can
  * draw it while the model is still writing it - a file write is minutes of
- * arguments - and its arguments follow, whole, when its block closes: the block
- * is structure rather than text, and an exactly-parsed argument object is worth
- * more than a partial one no client can act on. A call that was opened and never
- * closed makes the turn's finish "length", because a client that was told a
+ * arguments. Its argument object then grows in pieces (QE_TURN_CALL_ARGS_PART) as
+ * the model writes it: a string parameter's value as it arrives, any other value
+ * once its parameter closes, because only then is it known what it is. When the
+ * block closes, QE_TURN_CALL_ARGS repeats the whole object; the pieces are always
+ * exactly its prefix, so a client may use either. A call that was opened and
+ * never closed makes the turn's finish "length", because a client that was told a
  * call exists runs it on any other finish, with whatever arguments it has. */
 enum {
     QE_TURN_CONTENT,   /* answer text */
@@ -207,7 +209,9 @@ enum {
      * `utf8`/`nbytes` are its text. Reported so the server can say so: a dropped block
      * reaches a client as the text before it and a plain stop - a turn that looks like
      * the model simply ended it. */
-    QE_TURN_CALL_DROPPED
+    QE_TURN_CALL_DROPPED,
+    /* The next bytes of the open request's argument object, in order; see above. */
+    QE_TURN_CALL_ARGS_PART
 };
 
 typedef struct {

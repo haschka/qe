@@ -89,14 +89,25 @@ static void show(const char *tag, const char *s) {
 typedef struct {
     qe_str content, reasoning, args;
     qe_str names, ids;
+    qe_str parts; /* the pieces of the open call's arguments, appended */
+    int n_parts;
     int n_calls, n_stops, n_drops;
     const char *finish;
     int order[64];
     int n_order;
 } captured;
 
+/* Calls whose pieces did not add up to the whole argument object, over every
+ * test: the pieces are a promise about the whole, checked on every call fed. */
+static int part_mismatches;
+
 static int cap_cb(void *vp, const qe_turn_ev *ev) {
     captured *c = vp;
+    if (ev->kind == QE_TURN_CALL_ARGS_PART) {
+        qe_str_append(&c->parts, ev->utf8, (size_t)ev->nbytes);
+        c->n_parts++;
+        return 0;
+    }
     if (c->n_order < (int)(sizeof c->order / sizeof *c->order))
         c->order[c->n_order++] = ev->kind;
     switch (ev->kind) {
@@ -114,6 +125,11 @@ static int cap_cb(void *vp, const qe_turn_ev *ev) {
         c->n_calls++;
         break;
     case QE_TURN_CALL_ARGS:
+        /* a call in the JSON spelling is reported whole, without pieces */
+        if (c->parts.len &&
+            (c->parts.len != (size_t)ev->nbytes || memcmp(c->parts.p, ev->utf8, c->parts.len)))
+            part_mismatches++;
+        c->parts.len = 0;
         qe_str_append(&c->args, ev->utf8, (size_t)ev->nbytes);
         qe_str_puts(&c->args, "|");
         break;
@@ -130,6 +146,7 @@ static int cap_cb(void *vp, const qe_turn_ev *ev) {
 }
 
 static void cap_free(captured *c) {
+    qe_str_free(&c->parts);
     qe_str_free(&c->content);
     qe_str_free(&c->reasoning);
     qe_str_free(&c->args);
@@ -1229,9 +1246,69 @@ static void test_render(qe_tok *t) {
     printf("  renderer: %d checks against the checkpoint's vocabulary\n", checks - before);
 }
 
+/* A file write streams. Its string arguments are reported while the model writes
+ * them, held back only where a byte may still be structure: the start of a closing
+ * tag, the newline that frames a value, a character not yet whole, and anything
+ * from a function's closing tag on, which may still be part of the value. Fed in
+ * pieces of every size, the object is the same, the pieces add up to it, and fed a
+ * byte at a time it does arrive in many pieces before the block closes. */
+static void test_args_stream(void) {
+    int before = checks;
+    const char *schema =
+        "[{\"type\":\"function\",\"function\":{\"name\":\"write\",\"parameters\":"
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},"
+        "\"content\":{\"type\":\"string\"},\"mode\":{\"type\":\"integer\"}}}}}]";
+    qe_json *tools = qe_json_parse(schema, strlen(schema), NULL, 0);
+    CHECK(tools != NULL, "stream schema did not parse");
+    feed_tools = tools;
+    static const size_t sizes[] = { 0, 1, 2, 3, 5, 7, 13 };
+    char *whole = NULL;
+    for (size_t si = 0; si < sizeof sizes / sizeof *sizes; si++) {
+        /* a value with what looks like structure in it, built without spelling a tag */
+        char *content = dupf("int main(void) {\n  return a < b && c > 'd' \"e\";\n}\n"
+                             "%c/para not a close, %s inside, \xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80 done\n\n",
+                             (char)60, tag_close("function"));
+        const char *keys[] = { "path", "content", "mode" };
+        const char *vals[] = { "src/a.c", content, "420" };
+        const char *text = call_text("write", keys, vals, 3);
+        captured c = { 0 };
+        feed f = { 0 };
+        f_tok(&f, QE_MARK_TOOL_OPEN);
+        if (sizes[si])
+            f_text_split(&f, text, sizes[si]);
+        else
+            f_text(&f, text);
+        f_tok(&f, QE_MARK_TOOL_CLOSE);
+        f_tok(&f, QE_MARK_TURN_CLOSE);
+        int mism = part_mismatches;
+        CHECK(f_feed(&f, &c, 0) == 0, "a streamed write stopped the callback chain");
+        CHECK(part_mismatches == mism, "pieces of %zu bytes do not add up to the arguments", sizes[si]);
+        CHECK(c.n_calls == 1, "streamed write: %d calls", c.n_calls);
+        if (!whole)
+            whole = strdup(c.args.p ? c.args.p : "");
+        else
+            CHECK_STR(c.args.p, whole, "arguments depend on how the text was cut");
+        if (sizes[si] == 1)
+            CHECK(c.n_parts > 20, "a byte at a time gave only %d pieces", c.n_parts);
+        cap_free(&c);
+        cleared();
+    }
+    CHECK_STR(whole,
+              "{\"path\":\"src/a.c\",\"content\":\"int main(void) {\\n  return a \\u003c b \\u0026\\u0026 c "
+              "\\u003e \\u0027d\\u0027 \\\"e\\\";\\n}\\n\\u003c/para not a close, \\u003c/function\\u003e "
+              "inside, \\u00e9\\u20ac\\ud83d\\ude00 done\\n\\n\",\"mode\":420}|",
+              "streamed write arguments");
+    free(whole);
+    qe_json_free(tools);
+    feed_tools = NULL;
+    CHECK(part_mismatches == 0, "%d calls whose pieces did not add up", part_mismatches);
+    printf("  streamed arguments: %d checks\n", checks - before);
+}
+
 int main(int argc, char **argv) {
     printf("bench_chat: the conversation contract\n");
     test_parser();
+    test_args_stream();
     test_utf8();
 
     if (argc > 1 && argv[1][0]) {
