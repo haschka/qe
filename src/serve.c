@@ -30,6 +30,7 @@
 #include "tui.h"
 
 #include <errno.h>
+#include <netdb.h>
 #include <inttypes.h>
 /* The counters are `_Atomic uint64_t`, and GCC's `__atomic_add_fetch` builtin takes that type while
  * clang's refuses it; the C11 spelling is the one both accept, and a server that
@@ -1686,6 +1687,7 @@ int qe_serve(const qe_serve_opts *opts) {
         fprintf(stderr, "qe: %s\n", st.info.why);
 
     qe_http_opts ho = { .port = o.port,
+                        .host = o.bind_addr,
                         .max_conns = o.max_conns,
                         .max_body = 64u << 20,
                         .idle_secs = 600 };
@@ -1697,11 +1699,16 @@ int qe_serve(const qe_serve_opts *opts) {
     sigaction(SIGTERM, &sa, NULL);
     int lfd = qe_http_listen(&ho);
     if (lfd < 0) {
-        fprintf(stderr, "listen :%d: %s\n", o.port, strerror(errno));
+        fprintf(stderr, "listen %s%s:%d: %s\n", o.bind_addr && strchr(o.bind_addr, ':') &&
+                o.bind_addr[0] != '[' ? "[" : "", o.bind_addr ? o.bind_addr : "", o.port,
+                strerror(errno));
         qe_engine_close(eng);
         return 1;
     }
-    fprintf(stderr, "qe: listening on :%d\n", o.port);
+    char where[NI_MAXHOST + 16];
+    qe_http_bound(lfd, where, sizeof where);
+    fprintf(stderr, "qe: listening on %s%s\n", where,
+            where[0] == ':' ? " (every interface)" : "");
     /* The banner above scrolls away as soon as a panel redraws, so the panel gets
      * the sentence it repeats instead: which model, how big a window, where the
      * bytes are. A status line that cannot say what it is watching is guesswork. */
@@ -1714,9 +1721,9 @@ int qe_serve(const qe_serve_opts *opts) {
             snprintf(ctxs, sizeof ctxs, "%dk", st.info.n_ctx / 1024);
         else
             snprintf(ctxs, sizeof ctxs, "%d", st.info.n_ctx);
-        snprintf(head, sizeof head, "%s \xc2\xb7 %s \xc2\xb7 %s ctx \xc2\xb7 %s \xc2\xb7 :%d",
+        snprintf(head, sizeof head, "%s \xc2\xb7 %s \xc2\xb7 %s ctx \xc2\xb7 %s \xc2\xb7 %s",
                  st.info.id, st.info.label[0] ? st.info.label : st.info.arch, ctxs,
-                 st.info.stage, o.port);
+                 st.info.stage, where);
         qe_ui_start(o.ui, head);
         /* The second row of the panel, and deliberately the file's own name rather
          * than its path: a long path on a status row is a path that gets cut in half

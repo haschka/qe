@@ -701,8 +701,10 @@ void qe_http_opts_default(qe_http_opts *o) {
         o->id = "qe/0.1";
 }
 
-int qe_http_listen(const qe_http_opts *o) {
-    signal(SIGPIPE, SIG_IGN);
+/* Every interface, dual-stack on purpose: binding AF_INET6 with V6ONLY gives every
+ * client that resolves "localhost" to 127.0.0.1 a connection refused, which reads as
+ * a crashed server. */
+static int listen_any(const qe_http_opts *o) {
     int fd = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
     int family = AF_INET6;
     if (fd < 0) {
@@ -713,9 +715,6 @@ int qe_http_listen(const qe_http_opts *o) {
         return -1;
     int one = 1, zero = 0;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    /* Dual-stack on purpose. Binding AF_INET6 with V6ONLY gives every client
-     * that resolves "localhost" to 127.0.0.1 a connection refused, which reads
-     * as a crashed server. */
     if (family == AF_INET6)
         setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero);
     struct sockaddr_in6 a6 = { 0 };
@@ -742,6 +741,97 @@ int qe_http_listen(const qe_http_opts *o) {
         return -1;
     }
     return fd;
+}
+
+/* One address. A literal is taken as written ("[::1]", the way a URL writes it, is
+ * "::1"); "::" is every interface again, dual-stack, and "0.0.0.0" every IPv4 one. A
+ * name is resolved and the first of its addresses that binds is the listener, IPv4
+ * before IPv6: one socket cannot hold both, and "localhost" bound to ::1 alone refuses
+ * every client configured with 127.0.0.1. A literal chooses the family. */
+static int listen_host(const qe_http_opts *o, const char *host) {
+    char bare[256];
+    size_t n = strlen(host);
+    if (n >= 2 && host[0] == '[' && host[n - 1] == ']') {
+        host++;
+        n -= 2;
+    }
+    if (n >= sizeof bare) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    memcpy(bare, host, n);
+    bare[n] = 0;
+    char port[16];
+    snprintf(port, sizeof port, "%d", o->port);
+    struct addrinfo hints = { 0 }, *res = NULL;
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE | AI_NUMERICSERV;
+    int g = getaddrinfo(bare, port, &hints, &res);
+    if (g) {
+        fprintf(stderr, "listen: cannot resolve '%s': %s\n", bare,
+                g == EAI_SYSTEM ? strerror(errno) : gai_strerror(g));
+        errno = EADDRNOTAVAIL;
+        return -1;
+    }
+    int fd = -1, e = EADDRNOTAVAIL;
+    for (int pass = 0; pass < 2 && fd < 0; pass++) {
+        for (struct addrinfo *a = res; a && fd < 0; a = a->ai_next) {
+            if (a->ai_family != (pass ? AF_INET6 : AF_INET))
+                continue;
+            int s = socket(a->ai_family, a->ai_socktype | SOCK_CLOEXEC, a->ai_protocol);
+            if (s < 0) {
+                e = errno;
+                continue;
+            }
+            int one = 1;
+            setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+            if (a->ai_family == AF_INET6) {
+                const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)a->ai_addr;
+                int v6only = !IN6_IS_ADDR_UNSPECIFIED(&s6->sin6_addr);
+                setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof v6only);
+            }
+            if (bind(s, a->ai_addr, a->ai_addrlen) || listen(s, o->backlog)) {
+                e = errno;
+                close(s);
+                continue;
+            }
+            fd = s;
+        }
+    }
+    freeaddrinfo(res);
+    if (fd < 0)
+        errno = e;
+    return fd;
+}
+
+int qe_http_listen(const qe_http_opts *o) {
+    signal(SIGPIPE, SIG_IGN);
+    qe_http_opts d = *o;
+    qe_http_opts_default(&d);
+    if (!o->host || !*o->host || !strcmp(o->host, "*"))
+        return listen_any(&d);
+    return listen_host(&d, o->host);
+}
+
+int qe_http_bound(int lfd, char *buf, size_t n) {
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof ss;
+    char h[NI_MAXHOST], p[NI_MAXSERV];
+    if (getsockname(lfd, (struct sockaddr *)&ss, &sl) ||
+        getnameinfo((struct sockaddr *)&ss, sl, h, sizeof h, p, sizeof p,
+                    NI_NUMERICHOST | NI_NUMERICSERV)) {
+        snprintf(buf, n, "?");
+        return -1;
+    }
+    /* only the dual-stack wildcard is "every interface"; 0.0.0.0 is every IPv4 one */
+    if (ss.ss_family == AF_INET6 && !strcmp(h, "::"))
+        snprintf(buf, n, ":%s", p);
+    else if (ss.ss_family == AF_INET6)
+        snprintf(buf, n, "[%s]:%s", h, p);
+    else
+        snprintf(buf, n, "%s:%s", h, p);
+    return 0;
 }
 
 volatile sig_atomic_t qe_http_stop;

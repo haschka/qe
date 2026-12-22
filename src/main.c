@@ -44,6 +44,10 @@ static void usage(const char *argv0) {
            "                      window in one pass\n"
            "  --id NAME           model id reported to clients (default: qe-selftest)\n"
            "  --port N            listen port (default 8080)\n"
+           "  --host ADDR         address or name to listen on: 127.0.0.1, ::1 or [::1],\n"
+           "                      localhost, a LAN address (default: every interface,\n"
+           "                      IPv4 and IPv6; a name binds its first IPv4 address,\n"
+           "                      else its first IPv6 one)\n"
            "  --threads N          pool threads (default: every core but one)\n"
            "  --walk-threads N     threads a lone token's weight walk asks for, fewer\n"
            "                      than --threads being the way to price a different\n"
@@ -219,6 +223,8 @@ int main(int argc, char **argv) {
             as_str = &o.engine.id;
         else if (!strcmp(a, "--port"))
             as_int = &o.port;
+        else if (!strcmp(a, "--host"))
+            as_str = &o.bind_addr;
         else if (!strcmp(a, "--threads"))
             as_int = &o.engine.n_threads;
         else if (!strcmp(a, "--walk-threads"))

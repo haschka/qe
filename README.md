@@ -309,6 +309,7 @@ ones worth knowing:
 | `QE_I4_HEAD_WIN` | `1` | let a verify window read that copy too, which is what keeps k=1 speculation ahead |
 | `QE_I8_FLAT` | `1` | the flat one-scale-per-row dense copy a chunked prefill walks three rows against |
 | `QE_I8_MOE`, `QE_I8_RS`, `QE_I8_PROJ` | on | the int8 activation panel in front of the experts, the row scale, and the dense projections |
+| `--host ADDR` | every interface (IPv4 and IPv6) | address or name to listen on: `127.0.0.1`, `::1` or `[::1]`, `localhost`, a LAN address, `0.0.0.0`; a name binds its first IPv4 address, else its first IPv6 one |
 | `--spec-k N` | 0 | draft length for greedy requests: `1` with `--mtp` drafts off the head, `2` without it off the n-gram hash; off by default because at today's step speed neither beats the plain loop (`QE_SPEC_AUTO=1` restores the old resolution) |
 | `--batch N` | `1` | drive N sequences through one walk of the weights: 2.15-2.20x the step they share and 1.79x a wave of eight short requests, for 0.060 nats and a per-client tok/s that gets worse (`make lane`) |
 | `--walk-threads N`, `QE_WALK_THREADS` | every thread `--threads` has | threads a lone token's weight walk asks for. One kernel walking those bytes prefers 16 of 19 by 6.2 %; a step of them is 1.07x slower there, so the default is the whole pass and the knob is for a host whose bus is shaped differently (`make forward`'s width leg) |

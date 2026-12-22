@@ -47,6 +47,8 @@ typedef int (*qe_http_handler)(qe_http_conn *c, const qe_http_req *req, void *ct
 
 typedef struct {
     int port;
+    const char *host; /* address or name to bind; NULL, "" or "*" = every interface,
+                       * dual-stack. See qe_http_listen. */
     int max_conns;   /* handler threads; over the cap answers 503 */
     int backlog;
     size_t max_head; /* request line + headers */
@@ -69,6 +71,9 @@ typedef struct {
 void qe_http_opts_default(qe_http_opts *o);
 
 int qe_http_listen(const qe_http_opts *o); /* fd or -1, errno set */
+/* What the listener is bound to, as a client writes it: ":8080" for every interface,
+ * "127.0.0.1:8080", "[::1]:8080". 0, or -1 with "?" in buf. */
+int qe_http_bound(int lfd, char *buf, size_t n);
 /* Accepts until the listening socket is closed, qe_http_stop is set, or the
  * listener is broken. Blocks. Returns 0 when it stopped on request. */
 int qe_http_serve(int lfd, qe_http_handler h, void *ctx, const qe_http_opts *o);

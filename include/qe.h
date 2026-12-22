@@ -2544,7 +2544,9 @@ typedef enum {
 
 typedef struct {
     int port;
-    const char *bind_addr; /* NULL = every interface */
+    /* --host: the address or name to listen on ("127.0.0.1", "::1", "[::1]",
+     * "localhost", "192.168.1.5"); NULL = every interface, IPv4 and IPv6 */
+    const char *bind_addr;
     int max_conns;
     int verbose;
     /* Milliseconds a streamed reply may go without a byte before an SSE comment is
