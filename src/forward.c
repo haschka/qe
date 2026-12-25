@@ -1115,10 +1115,12 @@ static void gemv_chunk_rows(gemv_chunk_job *j, long lo, long hi) {
          * 86 rows, and the widest form this file has walks four tokens at a time. The tail
          * takes the walk with the hoisted exit below rather than being walked twice at two
          * different scales. */
+#if defined(__AVXVNNIINT8__)
         if (j->wf && qe_gemv_q8_0_flat_i8((const char *)j->wf + (size_t)lo * (size_t)j->K,
                                           j->ws + lo, j->ap, j->T, yp, hi - lo, j->K, j->K,
                                           QE_FLAT_TILE) == 0)
             return;
+#endif
         if (qe_gemv_i8_t(j->type,
                          (const char *)j->w + (size_t)lo * (size_t)j->row_bytes, j->ap, j->T, yp,
                          hi - lo, j->K, j->ldd) == 0)
