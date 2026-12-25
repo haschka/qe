@@ -438,9 +438,11 @@ void qe_gemv_q8_0_i8(const void *restrict W, const qe_i8panel *restrict a, int T
  * are the two tiles that fill the register file exactly). The panel has to be a row-scaled one, and a token group the tile does not
  * divide returns nonzero rather than walking part of it at the wrong scale. Compiled for the
  * signed instruction only - `ideas.md` 7.17. */
+#if defined(__AVXVNNIINT8__)
 int qe_gemv_q8_0_flat_i8(const void *restrict W, const float *restrict ws,
                          const qe_i8panel *restrict a, int T, float *const *restrict ys,
                          long n_rows, long K, long ldd, int tile_r);
+#endif
 void qe_gemv_iq4_nl_i8(const void *restrict W, const qe_i8panel *restrict a, int T,
                        float *const *restrict ys, long n_rows, long K, long ldd_blocks);
 void qe_gemv_iq3_s_i8(const void *restrict W, const qe_i8panel *restrict a, int T,
